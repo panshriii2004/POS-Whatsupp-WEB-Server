@@ -19,11 +19,13 @@ const client = new Client({
   authStrategy: new LocalAuth({ dataPath: './.wwebjs_auth' }),
   puppeteer: {
     headless: true,
+    executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
       '--disable-gpu',
+      '--no-zygote',
     ],
   },
 });
@@ -87,8 +89,18 @@ const safeInitialize = () => {
     isInitializing = false;
     connectionState = 'disconnected';
     lastError = err.message;
+    console.error('❌ WhatsApp initialization error:', err.message);
   });
 };
+
+// Root health check for Render and quick browser verification
+app.get('/', (req, res) => {
+  res.json({
+    service: 'POS WhatsApp Bridge',
+    status: connectionState,
+    connectedPhone: connectedInfo?.phone || null,
+  });
+});
 
 // 1. Live connection status & QR code for Customers.jsx
 app.get('/api/whatsapp/status', (req, res) => {
