@@ -1,0 +1,7 @@
+cd path\to\whatsapp-bridge
+@"
+node_modules/
+.wwebjs_auth/
+.wwebjs_cache/
+.env
+"@ | Out-File -Encoding utf8 .gitignore
