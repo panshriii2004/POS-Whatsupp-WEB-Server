@@ -1,12 +1,14 @@
 const express = require('express');
 const cors = require('cors');
 const QRCode = require('qrcode');
-const { Client, LocalAuth } = require('whatsapp-web.js');
+const pino = require('pino');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+const AUTH_DIR = path.join(__dirname, 'baileys_auth');
 
-// Explicit CORS & preflight handling for Express 5 + Render proxy
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
@@ -20,117 +22,121 @@ app.use((req, res, next) => {
 app.use(cors({ origin: '*' }));
 app.use(express.json());
 
+let sock = null;
 let connectionState = 'initializing'; // 'initializing' | 'qr' | 'connected' | 'disconnected'
 let latestQrDataUrl = null;
 let connectedInfo = null;
 let lastError = null;
-let isInitializing = false;
-let initStartedAt = 0;
+let isStarting = false;
+let qrTimeoutRetries = 0;
 
-const client = new Client({
-  authStrategy: new LocalAuth({ dataPath: './.wwebjs_auth' }),
-  authTimeoutMs: 60000,
-  puppeteer: {
-    headless: true,
-    executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--no-zygote',
-      '--no-first-run',
-      '--disable-extensions',
-      '--disable-software-rasterizer',
-      '--disable-background-networking',
-      '--disable-default-apps',
-      '--mute-audio',
-      '--renderer-process-limit=1',
-      '--js-flags=--max-old-space-size=256',
-    ],
-  },
-});
-
-client.on('qr', async (qr) => {
-  try {
-    latestQrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
-    connectionState = 'qr';
-    connectedInfo = null;
-    lastError = null;
-    isInitializing = false;
-    console.log('📱 New WhatsApp QR generated for browser scan.');
-  } catch (err) {
-    lastError = 'Failed to generate QR image';
-  }
-});
-
-client.on('authenticated', () => {
-  latestQrDataUrl = null;
-  lastError = null;
-  console.log('🔐 WhatsApp authenticated.');
-});
-
-client.on('ready', () => {
-  connectionState = 'connected';
-  latestQrDataUrl = null;
-  lastError = null;
-  isInitializing = false;
-
-  const rawNumber = client.info?.wid?.user || '';
-  connectedInfo = {
-    phone: rawNumber ? `+${rawNumber}` : 'Linked Number',
-    name: client.info?.pushname || 'Shop WhatsApp',
-  };
-  console.log(`✅ Shop WhatsApp connected: ${connectedInfo.name} (${connectedInfo.phone})`);
-});
-
-client.on('auth_failure', (msg) => {
-  connectionState = 'disconnected';
-  latestQrDataUrl = null;
-  connectedInfo = null;
-  isInitializing = false;
-  lastError = `Authentication failed: ${msg}`;
-});
-
-client.on('disconnected', (reason) => {
-  connectionState = 'disconnected';
-  latestQrDataUrl = null;
-  connectedInfo = null;
-  isInitializing = false;
-  lastError = `Disconnected: ${reason}`;
-  console.log('⚠️ WhatsApp disconnected:', reason);
-});
-
-const safeInitialize = () => {
-  if (connectionState === 'connected') return;
-  if (isInitializing && Date.now() - initStartedAt < 50000) return;
-
-  isInitializing = true;
-  initStartedAt = Date.now();
+async function startWhatsApp() {
+  if (isStarting || connectionState === 'connected') return;
+  isStarting = true;
   connectionState = 'initializing';
   lastError = null;
 
-  client.initialize().catch((err) => {
-    isInitializing = false;
+  try {
+    const baileys = await import('@whiskeysockets/baileys');
+    const makeWASocket =
+      baileys.default?.default || baileys.default || baileys.makeWASocket;
+    const {
+      useMultiFileAuthState,
+      DisconnectReason,
+      fetchLatestBaileysVersion,
+      Browsers,
+    } = baileys;
+
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+    let version;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+    } catch {
+      version = [2, 3000, 1015901307];
+    }
+
+    sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: 'silent' }),
+      browser: Browsers.macOS('Chrome'),
+      printQRInTerminal: false,
+      syncFullHistory: false,
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        latestQrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
+        connectionState = 'qr';
+        connectedInfo = null;
+        lastError = null;
+        console.log('📱 New WhatsApp QR generated.');
+      }
+
+      if (connection === 'open') {
+        connectionState = 'connected';
+        latestQrDataUrl = null;
+        lastError = null;
+        qrTimeoutRetries = 0;
+        const rawJid = sock.user?.id || '';
+        const phoneDigits = rawJid.split(':')[0].split('@')[0];
+        connectedInfo = {
+          phone: phoneDigits ? `+${phoneDigits}` : 'Linked Number',
+          name: sock.user?.name || 'Shop WhatsApp',
+        };
+        console.log(`✅ Shop WhatsApp connected: ${connectedInfo.name} (${connectedInfo.phone})`);
+      }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        const qrTimedOut = statusCode === DisconnectReason.timedOut || statusCode === 408;
+
+        latestQrDataUrl = null;
+        connectedInfo = null;
+        sock = null;
+
+        if (loggedOut) {
+          connectionState = 'disconnected';
+          lastError = 'Logged out from phone. Click Generate QR Code to link again.';
+          if (fs.existsSync(AUTH_DIR)) {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          }
+        } else if (qrTimedOut && qrTimeoutRetries >= 3) {
+          connectionState = 'disconnected';
+          lastError = 'QR code expired. Click Generate QR Code when ready to scan.';
+        } else {
+          if (qrTimedOut) qrTimeoutRetries += 1;
+          connectionState = 'initializing';
+          setTimeout(() => startWhatsApp(), 2000);
+        }
+      }
+    });
+  } catch (err) {
     connectionState = 'disconnected';
     lastError = err.message;
     console.error('❌ WhatsApp initialization error:', err.message);
-  });
-};
+  } finally {
+    isStarting = false;
+  }
+}
 
 app.get('/', (req, res) => {
   res.json({
     service: 'POS WhatsApp Bridge',
+    engine: 'baileys',
     status: connectionState,
     connectedPhone: connectedInfo?.phone || null,
   });
 });
 
 app.get('/api/whatsapp/status', (req, res) => {
-  if (connectionState === 'initializing' && Date.now() - initStartedAt > 55000) {
-    isInitializing = false;
-    safeInitialize();
-  }
   res.json({
     status: connectionState,
     qrCode: latestQrDataUrl,
@@ -141,9 +147,9 @@ app.get('/api/whatsapp/status', (req, res) => {
 });
 
 app.post('/api/whatsapp/connect', (req, res) => {
-  if (connectionState === 'disconnected' || Date.now() - initStartedAt > 50000) {
-    isInitializing = false;
-    safeInitialize();
+  qrTimeoutRetries = 0;
+  if (connectionState === 'disconnected') {
+    startWhatsApp();
   }
   res.json({
     status: connectionState,
@@ -155,15 +161,19 @@ app.post('/api/whatsapp/connect', (req, res) => {
 
 app.post('/api/whatsapp/disconnect', async (req, res) => {
   try {
-    if (connectionState === 'connected') {
-      await client.logout();
+    if (sock) {
+      await sock.logout().catch(() => {});
+      sock = null;
     }
-    connectionState = 'disconnected';
+    if (fs.existsSync(AUTH_DIR)) {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    }
+    qrTimeoutRetries = 0;
+    connectionState = 'initializing';
     connectedInfo = null;
     latestQrDataUrl = null;
-    isInitializing = false;
 
-    setTimeout(() => safeInitialize(), 1000);
+    setTimeout(() => startWhatsApp(), 1000);
     res.json({ success: true, message: 'Logged out. Generating new QR code...' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -172,7 +182,7 @@ app.post('/api/whatsapp/disconnect', async (req, res) => {
 
 app.post('/api/whatsapp/send', async (req, res) => {
   try {
-    if (connectionState !== 'connected') {
+    if (connectionState !== 'connected' || !sock) {
       return res.status(503).json({
         error: 'Shop WhatsApp is not connected. Please scan the QR code in the POS first.',
       });
@@ -184,14 +194,14 @@ app.post('/api/whatsapp/send', async (req, res) => {
     }
 
     const cleanDigits = String(phone).replace(/\D/g, '');
-    const chatId = `${cleanDigits}@c.us`;
+    const jid = `${cleanDigits}@s.whatsapp.net`;
 
-    const isRegistered = await client.isRegisteredUser(chatId);
-    if (!isRegistered) {
+    const [result] = await sock.onWhatsApp(jid);
+    if (!result || !result.exists) {
       return res.status(404).json({ error: `${phone} is not on WhatsApp.` });
     }
 
-    await client.sendMessage(chatId, message);
+    await sock.sendMessage(result.jid || jid, { text: message });
     console.log(`✅ Sent to ${name || cleanDigits} (${cleanDigits})`);
 
     await new Promise((resolve) => setTimeout(resolve, 2500));
@@ -203,8 +213,8 @@ app.post('/api/whatsapp/send', async (req, res) => {
   }
 });
 
-safeInitialize();
+startWhatsApp();
 
 app.listen(PORT, () => {
-  console.log(`🚀 Production WhatsApp Bridge running on port ${PORT}`);
+  console.log(`🚀 Lightweight WhatsApp Bridge running on port ${PORT}`);
 });
