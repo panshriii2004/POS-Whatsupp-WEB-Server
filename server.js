@@ -6,6 +6,17 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const app = express();
 const PORT = process.env.PORT || 3001;
 
+// Explicit CORS & preflight handling for Express 5 + Render proxy
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
 app.use(cors({ origin: '*' }));
 app.use(express.json());
 
@@ -28,13 +39,14 @@ const client = new Client({
       '--disable-dev-shm-usage',
       '--disable-gpu',
       '--no-zygote',
-      '--single-process',
       '--no-first-run',
       '--disable-extensions',
       '--disable-software-rasterizer',
       '--disable-background-networking',
       '--disable-default-apps',
       '--mute-audio',
+      '--renderer-process-limit=1',
+      '--js-flags=--max-old-space-size=256',
     ],
   },
 });
@@ -91,7 +103,7 @@ client.on('disconnected', (reason) => {
 
 const safeInitialize = () => {
   if (connectionState === 'connected') return;
-  if (isInitializing && Date.now() - initStartedAt < 45000) return;
+  if (isInitializing && Date.now() - initStartedAt < 50000) return;
 
   isInitializing = true;
   initStartedAt = Date.now();
@@ -115,7 +127,7 @@ app.get('/', (req, res) => {
 });
 
 app.get('/api/whatsapp/status', (req, res) => {
-  if (connectionState === 'initializing' && Date.now() - initStartedAt > 50000) {
+  if (connectionState === 'initializing' && Date.now() - initStartedAt > 55000) {
     isInitializing = false;
     safeInitialize();
   }
@@ -129,7 +141,7 @@ app.get('/api/whatsapp/status', (req, res) => {
 });
 
 app.post('/api/whatsapp/connect', (req, res) => {
-  if (connectionState === 'disconnected' || Date.now() - initStartedAt > 45000) {
+  if (connectionState === 'disconnected' || Date.now() - initStartedAt > 50000) {
     isInitializing = false;
     safeInitialize();
   }
