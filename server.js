@@ -14,9 +14,11 @@ let latestQrDataUrl = null;
 let connectedInfo = null;
 let lastError = null;
 let isInitializing = false;
+let initStartedAt = 0;
 
 const client = new Client({
   authStrategy: new LocalAuth({ dataPath: './.wwebjs_auth' }),
+  authTimeoutMs: 60000,
   puppeteer: {
     headless: true,
     executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
@@ -26,6 +28,13 @@ const client = new Client({
       '--disable-dev-shm-usage',
       '--disable-gpu',
       '--no-zygote',
+      '--single-process',
+      '--no-first-run',
+      '--disable-extensions',
+      '--disable-software-rasterizer',
+      '--disable-background-networking',
+      '--disable-default-apps',
+      '--mute-audio',
     ],
   },
 });
@@ -81,10 +90,14 @@ client.on('disconnected', (reason) => {
 });
 
 const safeInitialize = () => {
-  if (isInitializing || connectionState === 'connected') return;
+  if (connectionState === 'connected') return;
+  if (isInitializing && Date.now() - initStartedAt < 45000) return;
+
   isInitializing = true;
+  initStartedAt = Date.now();
   connectionState = 'initializing';
   lastError = null;
+
   client.initialize().catch((err) => {
     isInitializing = false;
     connectionState = 'disconnected';
@@ -93,7 +106,6 @@ const safeInitialize = () => {
   });
 };
 
-// Root health check for Render and quick browser verification
 app.get('/', (req, res) => {
   res.json({
     service: 'POS WhatsApp Bridge',
@@ -102,8 +114,11 @@ app.get('/', (req, res) => {
   });
 });
 
-// 1. Live connection status & QR code for Customers.jsx
 app.get('/api/whatsapp/status', (req, res) => {
+  if (connectionState === 'initializing' && Date.now() - initStartedAt > 50000) {
+    isInitializing = false;
+    safeInitialize();
+  }
   res.json({
     status: connectionState,
     qrCode: latestQrDataUrl,
@@ -113,9 +128,9 @@ app.get('/api/whatsapp/status', (req, res) => {
   });
 });
 
-// 2. Trigger connection / fresh QR from website UI
 app.post('/api/whatsapp/connect', (req, res) => {
-  if (connectionState === 'disconnected') {
+  if (connectionState === 'disconnected' || Date.now() - initStartedAt > 45000) {
+    isInitializing = false;
     safeInitialize();
   }
   res.json({
@@ -126,7 +141,6 @@ app.post('/api/whatsapp/connect', (req, res) => {
   });
 });
 
-// 3. Logout current shop WhatsApp & generate a new QR
 app.post('/api/whatsapp/disconnect', async (req, res) => {
   try {
     if (connectionState === 'connected') {
@@ -144,7 +158,6 @@ app.post('/api/whatsapp/disconnect', async (req, res) => {
   }
 });
 
-// 4. Send message from connected shop WhatsApp
 app.post('/api/whatsapp/send', async (req, res) => {
   try {
     if (connectionState !== 'connected') {
@@ -169,7 +182,6 @@ app.post('/api/whatsapp/send', async (req, res) => {
     await client.sendMessage(chatId, message);
     console.log(`✅ Sent to ${name || cleanDigits} (${cleanDigits})`);
 
-    // 2.5s pacing between bulk messages
     await new Promise((resolve) => setTimeout(resolve, 2500));
 
     return res.json({ success: true, to: cleanDigits });
