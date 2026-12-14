@@ -8,11 +8,12 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 3001;
 const AUTH_DIR = path.join(__dirname, 'baileys_auth');
+const API_SECRET = process.env.WA_API_SECRET || 'ccs-pos-wa-secret-2026';
 
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
@@ -21,6 +22,15 @@ app.use((req, res, next) => {
 
 app.use(cors({ origin: '*' }));
 app.use(express.json());
+
+// Block any request to /api/whatsapp/* that does not include the valid x-api-key
+app.use('/api/whatsapp', (req, res, next) => {
+  const clientKey = req.headers['x-api-key'];
+  if (!clientKey || clientKey !== API_SECRET) {
+    return res.status(401).json({ error: 'Unauthorized request' });
+  }
+  next();
+});
 
 let sock = null;
 let connectionState = 'initializing'; // 'initializing' | 'qr' | 'connected' | 'disconnected'
@@ -130,9 +140,7 @@ async function startWhatsApp() {
 app.get('/', (req, res) => {
   res.json({
     service: 'POS WhatsApp Bridge',
-    engine: 'baileys',
-    status: connectionState,
-    connectedPhone: connectedInfo?.phone || null,
+    status: 'online',
   });
 });
 
